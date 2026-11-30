@@ -35,11 +35,12 @@ Cada sample de entrenamiento es un vector de 13 features extraídas de una venta
 | 11 | `bollinger_b` | Bollinger %B (20, 2σ) | Bollinger |
 | 12 | `stochastic_k` | Stochastic %K (14) | Stochastic |
 
-### Pre-procesamiento
+### Pre-procesamiento y validación
 
 - **Z-score normalization**: cada feature se normaliza con media y desviación calculadas **solo sobre el split de entrenamiento** (80% más antiguo), evitando leakage del test set
-- **Train/test split**: 80/20 preservando orden temporal (no shuffle aleatorio, se usa el 80% más antiguo para entrenar y el 20% más reciente para evaluar)
-- **Mínimo de samples**: 10 (con menos datos no se entrena)
+- **Walk-forward**: 3 folds expansivos dentro del 80% más antiguo; el modelo final se entrena con ese 80% y las métricas se calculan solo con los folds out-of-sample
+- **Cost-aware**: se descuenta un coste round-trip de 1 bp; `accuracy` mide acierto direccional y `net_edge` acierto con movimiento suficiente para cubrir el coste
+- **Mínimo de samples**: 10 para entrenar; para votar hacen falta ≥30 muestras out-of-sample y `net_edge ≥ 0.52`
 
 ## Modelo: Regresión Logística
 
@@ -61,9 +62,9 @@ sigmoid(z) = 1 / (1 + e^(-z))
 
 ### Persistencia
 
-El modelo entrenado se guarda en SQLite (`ml_model` table) como JSON serializado, keyeado por símbolo y cantidad de datos. En la siguiente invocación con el mismo símbolo y misma cantidad de datos se reusa el modelo cacheado, evitando re-entrenar.
+El modelo entrenado se guarda en SQLite (`ml_model`) como JSON serializado con clave `(symbol, range, interval, data_count, feature_version)`. Así un modelo diario nunca se reutiliza para datos intradía con la misma cantidad de velas.
 
-Si el feature vector cambia (por ej. al agregar nuevas features), se detecta por mismatch en `weights.len()` y se re-entrena automáticamente.
+`feature_version = 2` (13 features, validación walk-forward y métrica `net_edge`). Las filas antiguas se conservan con versión 1 y nunca se cargan: se entrena un modelo nuevo la siguiente vez que se usa ese símbolo.
 
 ## Caché de datos OHLCV
 
@@ -74,8 +75,10 @@ Los datos descargados se guardan en SQLite (`trade_cache.db`) con clave compuest
 ```
 
 - **TTL**: 3 días, basado en `fetched_at` (momento de la descarga), no en la fecha del último candle
+- **Limpieza**: al abrir la DB se eliminan las series vencidas y el historial de consultas con más de 90 días
+- **Escritura**: `UPSERT` por vela; una respuesta parcial de Yahoo ya no borra el histórico bueno, y las velas sin `close/high/low` se descartan
 - **Aislamiento**: datos daily (`1d`) e intraday (`1h`) no se mezclan aunque sea el mismo símbolo
-- **`--refresh`**: fuerza descarga y reemplaza la serie completa para esa clave
+- **`--refresh`**: fuerza descarga y actualiza las velas recibidas para esa clave
 
 ## Sistema de decisión (forecast)
 
@@ -98,14 +101,14 @@ ADX no vota, solo modula la confianza del mensaje:
 
 Bollinger bandwidth y niveles S/R se muestran en el output pero solo %B y proximidad S/R participan en la votación.
 
-### 2. ML (voto ponderado por accuracy)
+### 2. ML (voto ponderado por ventaja neta)
 
-| Accuracy | Peso del voto |
-|----------|--------------|
-| > 0.70 | ±3.0 |
-| 0.60 – 0.70 | ±2.0 |
-| 0.50 – 0.60 | ±1.0 |
-| < 0.50 | ignorado |
+| `net_edge` (out-of-sample, tras coste) | Peso del voto |
+|----------------------------------------|--------------|
+| > 0.60 | ±3.0 |
+| 0.55 – 0.60 | ±2.0 |
+| 0.52 – 0.55 | ±1.0 |
+| < 0.52 o < 30 muestras | ignorado |
 
 ### Decisión final
 
@@ -149,11 +152,14 @@ Cada ejecución emite hasta dos señales accionables (corto y largo plazo):
 
 - **Lado**: `Compra (BUY)` si el pronóstico es alcista, `Venta (SELL)` si es bajista; sin señal si es `Neutral`.
 - **Zona de entrada**: banda de `0.5 × ATR(14)` alrededor del precio de referencia. Compra: `[precio − 0.5·ATR, precio]`; Venta: `[precio, precio + 0.5·ATR]`.
-- **Persistencia**: se guardan en SQLite (`trade_signals`) con `reference_ts`, `horizon_bars`, zona de entrada y `outcome` (`pending`/`win`/`loss`/`missed`). Se deduplican por `(symbol, interval, horizon, reference_ts, side)`.
-- **Resolución automática**: en cada ejecución se evalúan las señales pendientes con las velas nuevas:
+- **Referencia estable**: se usa la última vela **cerrada** (se descarta la vela en curso si su timestamp no está alineado con la cadencia), de modo que sucesivas descargas no cambian el `reference_ts`.
+- **Persistencia**: se guardan en SQLite (`trade_signals`) con `range_val`, `reference_ts`, `horizon_bars`, zona de entrada, `strategy_version` y `outcome` (`pending`/`win`/`loss`/`missed`/`expired`). Se deduplican por `(symbol, range, interval, horizon, reference_ts, side, strategy_version = v2)`.
+- **Resolución automática**: en cada ejecución se evalúan **todas** las señales pendientes (no solo las del símbolo actual) contra su serie cacheada:
+  - se localiza la primera vela en o después del `reference_ts` (Yahoo reescribe el timestamp de la vela en curso);
   - si el precio no toca la zona antes del vencimiento → `missed`;
-  - si la toca, se asume entrada en el punto medio de la zona y se compara el cierre a `horizon_bars` velas → `win`/`loss`.
-- **Aprendizaje**: el historial (aciertos/fallos y win rate) se recalcula y se muestra junto a cada nueva señal; con ≥10 señales resueltas y win rate < 45% se advierte baja fiabilidad.
+  - si la toca, se asume entrada en el punto medio de la zona y se compara el cierre a `horizon_bars` velas → `win`/`loss`;
+  - si quedó fuera de la ventana de caché o venció sin velas suficientes → `expired`.
+- **Aprendizaje**: el historial (win rate, cobertura de entrada, abiertas y vencidas) se recalcula y se muestra junto a cada nueva señal; con ≥10 señales resueltas y win rate < 45% se advierte baja fiabilidad.
 
 ## Tests
 
@@ -161,4 +167,4 @@ Cada ejecución emite hasta dos señales accionables (corto y largo plazo):
 cargo test
 ```
 
-68 tests unitarios cubren: MACD, RSI, ADX, ATR, retornos, volatilidad, OBV, Bollinger, Stochastic, series de indicadores, forecast ponderado, forecast de largo plazo (log-retornos, ventana reciente, horizonte por intervalo/cadencia), señales de trading (lado, zona de entrada, resolución win/loss/missed), persistencia y estadísticas en SQLite, normalización ML y edge cases con datos insuficientes.
+78 tests unitarios cubren: MACD, RSI, ADX, ATR, retornos, volatilidad, OBV, Bollinger, Stochastic, series de indicadores, forecast ponderado, forecast de largo plazo (log-retornos, ventana reciente, horizonte por intervalo/cadencia), señales de trading (lado, zona de entrada, resolución win/loss/missed/expired, vela parcial, referencia desplazada), persistencia, migraciones, limpieza de caché y estadísticas en SQLite, validación walk-forward con coste, normalización ML y edge cases con datos insuficientes.

@@ -1,8 +1,6 @@
 use tracing::info;
 
-use crate::models::{
-    Direction, Forecast, ForecastHorizon, SignalSide, SignalStats, TradeSignal,
-};
+use crate::models::{Direction, Forecast, ForecastHorizon, SignalSide, SignalStats, TradeSignal};
 
 pub fn print_source(source: &str) {
     info!("({source})");
@@ -93,11 +91,22 @@ pub fn print_signal(signal: &TradeSignal, stats: &SignalStats) {
         ),
         None => info!("  Historial: sin señales resueltas"),
     }
+    if let Some(coverage) = stats.coverage() {
+        info!(
+            "  Cobertura: {}/{} señales con entrada ({:.0}%)",
+            stats.resolved(),
+            stats.total(),
+            coverage * 100.0
+        );
+    }
     if stats.pending > 0 {
         info!("  Señales abiertas: {}", stats.pending);
     }
     if stats.missed > 0 {
         info!("  Sin entrada (zona no alcanzada): {}", stats.missed);
+    }
+    if stats.expired > 0 {
+        info!("  Vencidas sin datos suficientes: {}", stats.expired);
     }
     if stats.resolved() >= 10 {
         if let Some(rate) = stats.win_rate() {

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::indicators;
 use crate::models::{
-    Direction, Forecast, ForecastHorizon, IndicatorSignals, MlContribution, PriceData,
+    Direction, Forecast, ForecastHorizon, IndicatorSignals, MlAssessment, MlContribution, PriceData,
 };
 
 const RSI_PERIOD: usize = 14;
@@ -14,6 +14,10 @@ pub const LONG_TERM_HORIZON_DAYS: usize = 21;
 const LONG_TERM_WINDOW_FACTOR: usize = 3;
 /// Minimum projected return over the horizon to call a direction (0.005 = 0.5%).
 const LONG_TERM_MIN_RETURN: f64 = 0.005;
+/// Minimum out-of-sample samples before ML gets any vote.
+const MIN_ML_SAMPLES: usize = 30;
+/// Minimum cost-adjusted accuracy before ML gets any vote.
+const MIN_ML_NET_EDGE: f64 = 0.52;
 
 /// Indicators plus the weighted bullish/bearish vote.
 pub struct TechnicalSignals {
@@ -44,9 +48,11 @@ pub fn technical_signals(data: &PriceData) -> TechnicalSignals {
     let bollinger_b = indicators::bollinger_b_percent(&data.closes, 20, 2.0).unwrap_or(0.5);
     let bollinger_bw = indicators::bollinger_bandwidth(&data.closes, 20, 2.0).unwrap_or(0.0);
 
-    let stochastic_k = indicators::stochastic(&data.highs, &data.lows, &data.closes, 14).unwrap_or(50.0);
+    let stochastic_k =
+        indicators::stochastic(&data.highs, &data.lows, &data.closes, 14).unwrap_or(50.0);
 
-    let (supports, resistances) = indicators::support_resistance(&data.highs, &data.lows, 10, 0.005);
+    let (supports, resistances) =
+        indicators::support_resistance(&data.highs, &data.lows, 10, 0.005);
     let latest = *data.closes.last().unwrap_or(&0.0);
     let near_support = indicators::nearest_level_below(&supports, latest);
     let near_resistance = indicators::nearest_level_above(&resistances, latest);
@@ -97,13 +103,19 @@ pub fn technical_signals(data: &PriceData) -> TechnicalSignals {
 
     if let Some(sup) = nearest_support {
         let dist = (latest - sup) / latest;
-        if dist < 0.02 { bullish += 0.4; }
-        else if dist < 0.05 { bullish += 0.2; }
+        if dist < 0.02 {
+            bullish += 0.4;
+        } else if dist < 0.05 {
+            bullish += 0.2;
+        }
     }
     if let Some(res) = nearest_resistance {
         let dist = (res - latest) / latest;
-        if dist < 0.02 { bearish += 0.4; }
-        else if dist < 0.05 { bearish += 0.2; }
+        if dist < 0.02 {
+            bearish += 0.4;
+        } else if dist < 0.05 {
+            bearish += 0.2;
+        }
     }
 
     TechnicalSignals {
@@ -202,7 +214,11 @@ fn linear_regression_slope(values: &[f64]) -> f64 {
         numerator += x * (y - y_mean);
         denominator += x * x;
     }
-    if denominator == 0.0 { 0.0 } else { numerator / denominator }
+    if denominator == 0.0 {
+        0.0
+    } else {
+        numerator / denominator
+    }
 }
 
 /// Mean log return per candle of the close series.
@@ -214,15 +230,15 @@ fn log_slope(closes: &[f64]) -> f64 {
 #[allow(dead_code)]
 pub fn analyze(data: &PriceData) -> Option<Forecast> {
     let technical = technical_signals(data);
-    analyze_short(data, &technical, None, None)
+    analyze_short(data, &technical, None)
 }
 
 /// Short-term forecast (next candle) combining the technical vote and ML.
+/// ML only votes when its walk-forward edge survives an estimated trading cost.
 pub fn analyze_short(
     data: &PriceData,
     technical: &TechnicalSignals,
-    ml_bullish: Option<bool>,
-    ml_accuracy: Option<f64>,
+    ml: Option<&MlAssessment>,
 ) -> Option<Forecast> {
     if data.closes.len() < MIN_DATA_POINTS {
         return None;
@@ -232,23 +248,27 @@ pub fn analyze_short(
     let mut bullish = technical.bullish;
     let mut bearish = technical.bearish;
 
-    let ml_contrib = match ml_accuracy {
-        Some(acc) if acc > 0.60 => {
-            let w = if acc > 0.70 { 3.0 } else { 2.0 };
-            if ml_bullish == Some(true) {
-                bullish += w;
+    let ml_contrib = match ml {
+        Some(assessment)
+            if assessment.samples >= MIN_ML_SAMPLES && assessment.net_edge >= MIN_ML_NET_EDGE =>
+        {
+            let weight = if assessment.net_edge > 0.60 {
+                3.0
+            } else if assessment.net_edge > 0.55 {
+                2.0
             } else {
-                bearish += w;
-            }
-            MlContribution::High
-        }
-        Some(acc) if acc >= 0.50 => {
-            if ml_bullish == Some(true) {
-                bullish += 1.0;
+                1.0
+            };
+            if assessment.bullish {
+                bullish += weight;
             } else {
-                bearish += 1.0;
+                bearish += weight;
             }
-            MlContribution::Low
+            if assessment.net_edge > 0.55 {
+                MlContribution::High
+            } else {
+                MlContribution::Low
+            }
         }
         _ => MlContribution::Ignored,
     };
@@ -324,6 +344,16 @@ mod tests {
         }
     }
 
+    fn ml_assessment(net_edge: f64) -> MlAssessment {
+        MlAssessment {
+            bullish: true,
+            confidence: 0.6,
+            accuracy: net_edge,
+            net_edge,
+            samples: 60,
+        }
+    }
+
     #[test]
     fn test_compute_signals_returns_f64_scores() {
         let data = make_data((0..50).map(|i| 100.0 + (i as f64).sin() * 10.0).collect());
@@ -361,7 +391,7 @@ mod tests {
     fn test_analyze_with_ml_high_confidence() {
         let data = make_data((0..50).map(|i| 100.0 + (i as f64).sin() * 10.0).collect());
         let technical = technical_signals(&data);
-        let result = analyze_short(&data, &technical, Some(true), Some(0.75));
+        let result = analyze_short(&data, &technical, Some(&ml_assessment(0.65)));
         assert!(result.is_some());
         let f = result.unwrap();
         assert!(f.ml_used);
@@ -371,17 +401,35 @@ mod tests {
     fn test_analyze_with_ml_low_accuracy_ignored() {
         let data = make_data((0..50).map(|i| 100.0 + (i as f64).sin() * 10.0).collect());
         let technical = technical_signals(&data);
-        let result = analyze_short(&data, &technical, Some(true), Some(0.40));
+        let result = analyze_short(&data, &technical, Some(&ml_assessment(0.40)));
         assert!(result.is_some());
         let f = result.unwrap();
         assert!(!f.ml_used);
     }
 
     #[test]
+    fn test_analyze_ignores_ml_without_enough_out_of_sample_data() {
+        let data = make_data((0..50).map(|i| 100.0 + (i as f64).sin() * 10.0).collect());
+        let technical = technical_signals(&data);
+        let mut weak = ml_assessment(0.65);
+        weak.samples = 5;
+        let result = analyze_short(&data, &technical, Some(&weak)).unwrap();
+        assert!(!result.ml_used);
+    }
+
+    #[test]
+    fn test_analyze_ignores_ml_below_cost_adjusted_edge() {
+        let data = make_data((0..50).map(|i| 100.0 + (i as f64).sin() * 10.0).collect());
+        let technical = technical_signals(&data);
+        let result = analyze_short(&data, &technical, Some(&ml_assessment(0.50))).unwrap();
+        assert!(!result.ml_used);
+    }
+
+    #[test]
     fn test_analyze_with_ml_insufficient_data() {
         let data = make_data(vec![100.0; 20]);
         let technical = technical_signals(&data);
-        let result = analyze_short(&data, &technical, Some(true), Some(0.75));
+        let result = analyze_short(&data, &technical, Some(&ml_assessment(0.65)));
         assert!(result.is_none());
     }
 
@@ -389,7 +437,7 @@ mod tests {
     fn test_short_term_forecast_horizon_is_short() {
         let data = make_data((0..50).map(|i| 100.0 + (i as f64).sin() * 10.0).collect());
         let technical = technical_signals(&data);
-        let forecast = analyze_short(&data, &technical, None, None).unwrap();
+        let forecast = analyze_short(&data, &technical, None).unwrap();
         assert_eq!(forecast.horizon, ForecastHorizon::Short);
         assert!(forecast.projected_price.is_none());
     }
@@ -491,7 +539,11 @@ mod tests {
     #[test]
     fn test_long_term_projection_uses_log_returns() {
         let growth = 0.01;
-        let data = make_data((0..100).map(|i| 100.0 * (growth * i as f64).exp()).collect());
+        let data = make_data(
+            (0..100)
+                .map(|i| 100.0 * (growth * i as f64).exp())
+                .collect(),
+        );
         let technical = technical_signals(&data);
         let forecast = analyze_long_term(&data, &technical, LONG_TERM_HORIZON_DAYS).unwrap();
 

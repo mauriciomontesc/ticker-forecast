@@ -9,6 +9,8 @@ mod models;
 mod signal;
 mod traits;
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 
 use crate::db::Database;
@@ -49,10 +51,15 @@ async fn main() -> Result<()> {
     }
 
     let technical = forecast::technical_signals(&data);
-    let ml_result = ml::predict_next(&data, &config.symbol, Some(&db as &dyn PriceRepository));
-    let (ml_bullish, ml_accuracy) = ml_result.map(|(d, _c, a)| (d, a)).unzip();
+    let ml = ml::predict_next(
+        &data,
+        &config.symbol,
+        &config.range,
+        &config.interval,
+        Some(&db as &dyn PriceRepository),
+    );
 
-    let short = forecast::analyze_short(&data, &technical, ml_bullish, ml_accuracy);
+    let short = forecast::analyze_short(&data, &technical, ml.as_ref());
     let long_bars = forecast::horizon_bars_for(&data, &config.interval);
     let long = forecast::analyze_long_term(&data, &technical, long_bars);
 
@@ -63,18 +70,54 @@ async fn main() -> Result<()> {
         tracing::warn!("No se pudo generar pronóstico de largo plazo: datos insuficientes");
     }
 
-    // Resolve pending signals with the candles fetched since they were issued.
-    for pending_signal in db.pending_signals(&config.symbol, &config.interval)? {
-        if let Some((outcome, price)) = signal::resolve(&pending_signal, &data) {
-            db.resolve_signal(pending_signal.id, &outcome, price)?;
+    // Resolve every pending signal against its own cached series, not only the
+    // symbol currently being queried.
+    let mut series_cache: HashMap<(String, String, String), PriceData> = HashMap::new();
+    series_cache.insert(
+        (
+            config.symbol.clone(),
+            config.range.clone(),
+            config.interval.clone(),
+        ),
+        data.clone(),
+    );
+    for pending in db.all_pending_signals()? {
+        let key = (
+            pending.symbol.clone(),
+            pending.range.clone(),
+            pending.interval.clone(),
+        );
+        if !series_cache.contains_key(&key) {
+            if let Some(series) = db.load_cached_for_signal(&pending)? {
+                series_cache.insert(key.clone(), series);
+            }
+        }
+        if let Some(series) = series_cache.get(&key) {
+            if let Some((outcome, price)) = signal::resolve(&pending, series) {
+                db.resolve_signal(pending.id, &outcome, price)?;
+            }
         }
     }
 
     let short_signal = short.as_ref().and_then(|forecast| {
-        signal::build(&config.symbol, &config.interval, &data, forecast, 1)
+        signal::build(
+            &config.symbol,
+            &config.range,
+            &config.interval,
+            &data,
+            forecast,
+            1,
+        )
     });
     let long_signal = long.as_ref().and_then(|forecast| {
-        signal::build(&config.symbol, &config.interval, &data, forecast, long_bars)
+        signal::build(
+            &config.symbol,
+            &config.range,
+            &config.interval,
+            &data,
+            forecast,
+            long_bars,
+        )
     });
 
     if let Some(signal) = &short_signal {

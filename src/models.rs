@@ -1,3 +1,7 @@
+/// Bumped whenever the signal construction or resolution rules change, so old
+/// rows are not compared against a new strategy's history.
+pub const SIGNAL_STRATEGY_VERSION: &str = "v2";
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct PriceData {
@@ -115,6 +119,7 @@ impl SignalSide {
 #[derive(Debug, Clone)]
 pub struct TradeSignal {
     pub symbol: String,
+    pub range: String,
     pub interval: String,
     pub horizon: ForecastHorizon,
     pub side: SignalSide,
@@ -133,6 +138,7 @@ pub struct TradeSignal {
 pub struct StoredSignal {
     pub id: i64,
     pub symbol: String,
+    pub range: String,
     pub interval: String,
     pub horizon: ForecastHorizon,
     pub side: SignalSide,
@@ -148,12 +154,27 @@ pub struct SignalStats {
     pub wins: usize,
     pub losses: usize,
     pub missed: usize,
+    pub expired: usize,
     pub pending: usize,
 }
 
 impl SignalStats {
     pub fn resolved(&self) -> usize {
         self.wins + self.losses
+    }
+
+    pub fn total(&self) -> usize {
+        self.resolved() + self.missed + self.expired + self.pending
+    }
+
+    /// Share of signals whose entry zone was actually reached.
+    pub fn coverage(&self) -> Option<f64> {
+        let total = self.total();
+        if total == 0 {
+            None
+        } else {
+            Some(self.resolved() as f64 / total as f64)
+        }
     }
 
     pub fn win_rate(&self) -> Option<f64> {
@@ -164,4 +185,17 @@ impl SignalStats {
             Some(self.wins as f64 / resolved as f64)
         }
     }
+}
+
+/// Out-of-sample ML assessment used by the short-term vote.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MlAssessment {
+    pub bullish: bool,
+    pub confidence: f64,
+    /// Directional accuracy on walk-forward folds.
+    pub accuracy: f64,
+    /// Accuracy after subtracting an estimated round-trip trading cost.
+    pub net_edge: f64,
+    /// Number of out-of-sample samples behind `accuracy` and `net_edge`.
+    pub samples: usize,
 }
